@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Compartilhar tela</title>
+<style>
+  :root { --fundo:#14181d; --painel:#1e242b; --linha:#36404b; --texto:#eef2f5; --fraco:#a3b0bc; --cor:#ffb454; --ok:#7bd88f; --erro:#ff8a80; }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--fundo); color:var(--texto); font:16px/1.5 "Segoe UI",system-ui,sans-serif; }
+  main { max-width:960px; margin:0 auto; padding:32px 20px 48px; }
+  h1 { font-size:28px; line-height:1.2; margin:0 0 6px; }
+  h2 { font-size:18px; margin:0 0 6px; }
+  p { margin:0 0 12px; color:var(--fraco); max-width:65ch; }
+  section { background:var(--painel); border:1px solid var(--linha); border-radius:10px; padding:20px; margin-top:16px; }
+  .linha { display:flex; flex-wrap:wrap; gap:12px; align-items:end; }
+  button { font:inherit; font-weight:600; padding:10px 18px; border-radius:8px; border:1px solid var(--linha); background:#2a323b; color:var(--texto); cursor:pointer; }
+  button.forte { background:var(--cor); border-color:var(--cor); color:#241600; }
+  button:hover { filter:brightness(1.1); }
+  button:disabled { opacity:.45; cursor:default; }
+  :focus-visible { outline:2px solid var(--cor); outline-offset:2px; }
+  label { display:grid; gap:4px; font-size:14px; color:var(--fraco); }
+  select, textarea { font:inherit; color:var(--texto); background:var(--fundo); border:1px solid var(--linha); border-radius:8px; padding:9px 10px; }
+  textarea { width:100%; height:84px; resize:vertical; font:13px/1.4 Consolas,monospace; word-break:break-all; margin-bottom:10px; }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; display:block; }
+  #estado { font-weight:600; color:var(--texto); }
+  #estado.ok { color:var(--ok); } #estado.erro { color:var(--erro); }
+  #medidas { font-variant-numeric:tabular-nums; margin:10px 0 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Compartilhar tela</h1>
+  <p>O vídeo vai direto de um PC para o outro. Os dois precisam deste mesmo arquivo aberto.</p>
+
+  <section id="inicio">
+    <div class="linha">
+      <label>Quadros por segundo
+        <select id="fps"><option>60</option><option selected>100</option></select>
+      </label>
+      <label>Qualidade (internet de envio)
+        <select id="banda"><option value="10">Leve, 10 Mbps</option><option value="20" selected>Boa, 20 Mbps</option><option value="35">Máxima, 35 Mbps</option></select>
+      </label>
+      <button class="forte" id="mostrar">Mostrar minha tela</button>
+      <button id="assistir">Assistir</button>
+    </div>
+  </section>
+
+  <section id="passoSai" hidden>
+    <h2 id="tituloSai"></h2>
+    <p id="textoSai"></p>
+    <textarea id="codigoSai" readonly aria-label="Código para enviar"></textarea>
+    <button class="forte" id="copiar">Copiar código</button>
+  </section>
+
+  <section id="passoEntra" hidden>
+    <h2 id="tituloEntra"></h2>
+    <textarea id="codigoEntra" aria-label="Código recebido" placeholder="Cole aqui o código"></textarea>
+    <button class="forte" id="usar">Usar código</button>
+  </section>
+
+  <section id="palco" hidden>
+    <p id="estado" role="status">Esperando</p>
+    <video id="video" autoplay playsinline muted></video>
+    <p id="medidas"></p>
+    <div class="linha" style="margin-top:12px">
+      <button id="som" hidden>Ligar som</button>
+      <button id="cheia">Tela cheia</button>
+      <button id="parar">Parar</button>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let pc, papel, fluxo, relogio, antes;
+
+const estado = (texto, classe = "") => { $("palco").hidden = false; $("estado").textContent = texto; $("estado").className = classe; };
+
+// O código é a descrição da conexão, comprimida para caber numa mensagem do Discord
+async function passa(bytes, tr) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(tr)).arrayBuffer()); }
+async function fecha(desc) {
+  const b = await passa(new TextEncoder().encode(desc.sdp.replace(/a=candidate:\S+ \d+ tcp [^\r\n]*\r\n/gi, "")), new CompressionStream("deflate-raw"));
+  return (desc.type === "offer" ? "TELA1-" : "TELA2-") + btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+async function abre(texto, tipo) {
+  const c = texto.replace(/[\s`]/g, ""), prefixo = tipo === "offer" ? "TELA1-" : "TELA2-";
+  if (!c.startsWith(prefixo)) throw new Error(/^TELA[12]-/.test(c) ? "Esse é o código errado: cole o que o seu amigo mandou, não o seu." : "Esse código está incompleto. Copie de novo, inteiro.");
+  try {
+    const b = Uint8Array.from(atob(c.slice(6).replace(/-/g, "+").replace(/_/g, "/")), x => x.charCodeAt(0));
+    return { type: tipo, sdp: new TextDecoder().decode(await passa(b, new DecompressionStream("deflate-raw"))) };
+  } catch { throw new Error("Esse código está incompleto. Copie de novo, inteiro."); }
+}
+
+function conecta() {
+  pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    if (s === "connected") { estado("Conectado", "ok"); $("passoSai").hidden = $("passoEntra").hidden = true; ajusta(); mede(); }
+    else if (s === "connecting") estado("Conectando");
+    else if (s === "disconnected") estado("A conexão caiu. Tentando voltar.");
+    else if (s === "failed") estado("Não deu para ligar os dois PCs direto. A internet de um de vocês bloqueia esse tipo de conexão.", "erro");
+  };
+}
+// Espera o navegador descobrir os endereços, para um código só bastar
+const pronto = () => new Promise(ok => {
+  if (pc.iceGatheringState === "complete") return ok();
+  const t = setTimeout(ok, 5000);
+  pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); } });
+});
+// H264 usa a placa de vídeo; VP8 fica de reserva
+function escolheCodec(tr) {
+  const todos = RTCRtpReceiver.getCapabilities("video").codecs;
+  const h = todos.filter(c => /h264/i.test(c.mimeType) && /packetization-mode=1/.test(c.sdpFmtpLine || ""));
+  const perfil = p => h.find(c => c.sdpFmtpLine.includes("profile-level-id=" + p));
+  const lista = [...[perfil("64"), perfil("42e0") || perfil("42")].filter(Boolean), ...todos.filter(c => /vp8|rtx/i.test(c.mimeType))];
+  try { tr.setCodecPreferences(lista); } catch {}
+}
+// O navegador anuncia H264 nível 3.1, que trava em 720p. O 5.2 libera 1080p acima de 60 fps.
+const libera = sdp => sdp.replace(/(profile-level-id=[0-9a-f]{4})[0-9a-f]{2}/gi, (_, p) => p + "34");
+async function ajusta() {
+  if (papel !== "mostra") return;
+  const s = pc.getSenders().find(x => x.track?.kind === "video"), p = s.getParameters();
+  if (!p.encodings?.length) return;
+  p.encodings[0].maxBitrate = $("banda").value * 1e6;
+  p.encodings[0].maxFramerate = +$("fps").value;
+  p.degradationPreference = "maintain-framerate";
+  await s.setParameters(p).catch(() => {});
+}
+function mede() {
+  clearInterval(relogio); antes = null;
+  relogio = setInterval(async () => {
+    for (const r of (await pc.getStats()).values()) {
+      if (r.kind !== "video" || r.type !== (papel === "mostra" ? "outbound-rtp" : "inbound-rtp")) continue;
+      const bytes = r.bytesSent ?? r.bytesReceived, quadros = r.framesSent ?? r.framesDecoded;
+      if (antes && r.timestamp > antes.t) {
+        const s = (r.timestamp - antes.t) / 1000;
+        const freio = { cpu: " · o PC não está dando conta", bandwidth: " · a internet está segurando" }[r.qualityLimitationReason] || "";
+        $("medidas").textContent = `${r.frameWidth || 0}×${r.frameHeight || 0} · ${Math.round((quadros - antes.q) / s)} fps · ${((bytes - antes.b) * 8 / s / 1e6).toFixed(1)} Mbps${freio}`;
+      }
+      antes = { t: r.timestamp, b: bytes, q: quadros };
+    }
+  }, 1000);
+}
+function mostraCodigo(titulo, texto, codigo) {
+  $("tituloSai").textContent = titulo; $("textoSai").textContent = texto; $("codigoSai").value = codigo; $("passoSai").hidden = false;
+}
+
+$("mostrar").onclick = async () => {
+  const fps = +$("fps").value;
+  try {
+    fluxo = await navigator.mediaDevices.getDisplayMedia({
+      video: { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: fps, max: fps } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch { return estado("Nenhuma tela foi escolhida. Clique em Mostrar minha tela de novo.", "erro"); }
+  papel = "mostra"; $("inicio").hidden = true; $("video").srcObject = fluxo;
+  estado("Preparando o código");
+  conecta();
+  for (const t of fluxo.getTracks()) { if (t.kind === "video") { t.contentHint = "motion"; t.onended = encerra; } pc.addTrack(t, fluxo); }
+  escolheCodec(pc.getTransceivers().find(t => t.sender.track.kind === "video"));
+  await pc.setLocalDescription(await pc.createOffer()); await pronto();
+  mostraCodigo("1. Mande este código para o seu amigo", "Ele cola na página dele e te devolve outro código. Não feche esta página.", await fecha(pc.localDescription));
+  $("tituloEntra").textContent = "2. Cole aqui o código que ele devolveu"; $("passoEntra").hidden = false;
+  estado("Esperando o código do seu amigo");
+};
+
+$("assistir").onclick = () => {
+  papel = "assiste"; $("inicio").hidden = true;
+  $("tituloEntra").textContent = "1. Cole aqui o código que o seu amigo mandou"; $("passoEntra").hidden = false; $("codigoEntra").focus();
+};
+
+$("usar").onclick = async () => {
+  $("usar").disabled = true;
+  try {
+    if (papel === "mostra") {
+      const r = await abre($("codigoEntra").value, "answer");
+      // Começa já com boa qualidade, em vez de subir aos poucos
+      r.sdp = libera(r.sdp).replace(/(a=fmtp:\d+ [^\r\n]*packetization-mode=1[^\r\n]*)/g, "$1;x-google-start-bitrate=8000");
+      await pc.setRemoteDescription(r); estado("Conectando");
+    } else {
+      const oferta = await abre($("codigoEntra").value, "offer");
+      conecta();
+      pc.ontrack = e => {
+        $("video").srcObject = e.streams[0];
+        try { e.receiver.jitterBufferTarget = 0; } catch {}
+        if (e.track.kind === "audio") $("som").hidden = false;
+      };
+      oferta.sdp = libera(oferta.sdp);
+      await pc.setRemoteDescription(oferta);
+      await pc.setLocalDescription(await pc.createAnswer()); await pronto();
+      $("passoEntra").hidden = true;
+      mostraCodigo("2. Devolva este código para o seu amigo", "Quando ele colar, a tela aparece aqui. Não feche esta página.", await fecha(pc.localDescription));
+      estado("Esperando o seu amigo colar o código");
+    }
+  } catch (e) { estado(e.message, "erro"); }
+  $("usar").disabled = false;
+};
+
+$("copiar").onclick = async () => {
+  $("codigoSai").select();
+  try { await navigator.clipboard.writeText($("codigoSai").value); } catch { document.execCommand("copy"); }
+  $("copiar").textContent = "Copiado"; setTimeout(() => $("copiar").textContent = "Copiar código", 1500);
+};
+$("som").onclick = () => { $("video").muted = !$("video").muted; $("som").textContent = $("video").muted ? "Ligar som" : "Desligar som"; };
+$("cheia").onclick = () => $("video").requestFullscreen();
+function encerra() { fluxo?.getTracks().forEach(t => t.stop()); pc?.close(); location.reload(); }
+$("parar").onclick = encerra;
+</script>
+</body>
+</html>
