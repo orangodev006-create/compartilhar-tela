@@ -35,6 +35,7 @@
   <p>O vídeo vai do PC de quem mostra para o de quem assiste, criptografado.</p>
 
   <section id="inicio" hidden>
+    <p id="aviso" hidden>Você está no Firefox: aqui a imagem trava mais e o som não vai junto. Para transmitir, abra esta página no Edge ou no Chrome.</p>
     <div class="linha">
       <label>Quadros por segundo
         <select id="fps"><option>60</option><option selected>100</option></select>
@@ -75,6 +76,7 @@ const SERVIDORES = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun
 const BLOQUEIO = "A internet de um de vocês está bloqueando a ligação direta. Tentando de novo. Se não for, um dos dois pode testar com a internet do celular.";
 const sala = location.hash.slice(1), papel = sala ? "assiste" : "mostra";
 let peer, canal, pc, fluxo, relogio, antes, tentativa;
+const MAXIMO = 4, pessoas = new Map(); // quem está assistindo: canal -> conexão
 
 const estado = (texto, classe = "") => { $("palco").hidden = false; $("estado").textContent = texto; $("estado").className = classe; };
 
@@ -94,10 +96,10 @@ function conecta() {
   este.onconnectionstatechange = () => {
     if (este !== pc) return;
     const s = este.connectionState;
-    if (s === "connected") { estado("Conectado", "ok"); ajusta(); mede(); }
+    if (s === "connected") { estado("Conectado", "ok"); mede(); }
     else if (s === "connecting") estado("Conectando");
     else if (s === "disconnected") estado("A conexão caiu. Tentando voltar.");
-    else if (s === "failed") papel === "assiste" ? (estado(BLOQUEIO, "erro"), procura(4000)) : estado("A conexão falhou. Esperando seu amigo tentar de novo.", "erro");
+    else if (s === "failed") { estado(BLOQUEIO, "erro"); procura(4000); }
   };
   return este;
 }
@@ -107,17 +109,18 @@ const pronto = pc => new Promise(ok => {
   pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); } });
 });
 // H264 usa a placa de vídeo; VP8 fica de reserva
+// No Firefox o H264 saiu sem nenhum quadro no teste, então lá vai só o VP8
+const FIREFOX = /firefox/i.test(navigator.userAgent);
 function escolheCodec(tr) {
   const todos = RTCRtpReceiver.getCapabilities("video").codecs;
   const h = todos.filter(c => /h264/i.test(c.mimeType) && /packetization-mode=1/.test(c.sdpFmtpLine || ""));
   const perfil = p => h.find(c => c.sdpFmtpLine.includes("profile-level-id=" + p));
-  const lista = [...[perfil("64"), perfil("42e0") || perfil("42")].filter(Boolean), ...todos.filter(c => /vp8|rtx/i.test(c.mimeType))];
+  const lista = [...(FIREFOX ? [] : [perfil("64"), perfil("42e0") || perfil("42")].filter(Boolean)), ...todos.filter(c => /vp8|rtx/i.test(c.mimeType))];
   try { tr.setCodecPreferences(lista); } catch {}
 }
 // O navegador anuncia H264 nível 3.1, que trava em 720p. O 5.2 libera 1080p acima de 60 fps.
 const libera = sdp => sdp.replace(/(profile-level-id=[0-9a-f]{4})[0-9a-f]{2}/gi, (_, p) => p + "34");
-async function ajusta() {
-  if (papel !== "mostra") return;
+async function ajusta(pc) {
   const s = pc.getSenders().find(x => x.track?.kind === "video"), p = s.getParameters();
   if (!p.encodings?.length) return;
   p.encodings[0].maxBitrate = $("banda").value * 1e6;
@@ -128,7 +131,9 @@ async function ajusta() {
 function mede() {
   clearInterval(relogio); antes = null;
   relogio = setInterval(async () => {
-    for (const r of (await pc.getStats()).values()) {
+    const alvo = papel === "mostra" ? ligados()[0] : pc;
+    if (!alvo) return;
+    for (const r of (await alvo.getStats()).values()) {
       if (r.kind !== "video" || r.type !== (papel === "mostra" ? "outbound-rtp" : "inbound-rtp")) continue;
       const bytes = r.bytesSent ?? r.bytesReceived, quadros = r.framesSent ?? r.framesDecoded;
       if (antes && r.timestamp > antes.t) {
@@ -144,30 +149,48 @@ function mede() {
 // ---- Quem mostra
 function abreSala(id) {
   peer = new Peer(id, { config: SERVIDORES });
-  peer.on("open", () => { if (pc?.connectionState !== "connected") estado("Pronto. Mande o link e espere seu amigo entrar."); });
+  peer.on("open", () => { resumo(); });
   peer.on("connection", c => c.on("open", () => atende(c)));
   peer.on("disconnected", () => setTimeout(() => { if (peer && !peer.destroyed) peer.reconnect(); }, 2000));
   peer.on("error", e => {
     if (e.type === "unavailable-id") { estado("Preparando o link"); peer.destroy(); setTimeout(() => abreSala(id), 3000); }
-    else if (pc?.connectionState !== "connected") estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro");
+    else if (!ligados().length) estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro");
   });
 }
+const ligados = () => [...pessoas.values()].filter(p => p.connectionState === "connected");
+function resumo() {
+  const n = ligados().length;
+  if (n) return estado(n === 1 ? "Conectado. 1 pessoa assistindo" : `Conectado. ${n} pessoas assistindo`, "ok");
+  $("medidas").textContent = "";
+  estado(pessoas.size ? "Seu amigo entrou. Conectando" : "Pronto. Mande o link e espere seu amigo entrar.");
+}
+function tira(c) {
+  const p = pessoas.get(c);
+  if (!p) return;
+  pessoas.delete(c); p.close(); c.close(); resumo();
+}
+// Cada pessoa tem a própria conexão: uma entrar não derruba a outra
 async function atende(c) {
-  if (canal !== c) canal?.close();
-  canal = c;
-  const este = conecta();
-  estado("Seu amigo entrou. Conectando");
+  if (pessoas.size >= MAXIMO) { c.send({ tipo: "cheio" }); return; }
+  const este = new RTCPeerConnection(SERVIDORES);
+  pessoas.set(c, este); resumo();
+  este.onconnectionstatechange = () => {
+    if (este.connectionState === "failed") return tira(c);
+    if (este.connectionState === "connected") { ajusta(este); if (ligados().length === 1) mede(); }
+    resumo();
+  };
   c.on("data", async m => {
-    if (este !== pc || m?.tipo !== "resposta") return;
+    if (m?.tipo !== "resposta") return;
     // Começa já com boa qualidade, em vez de subir aos poucos
     const sdp = libera(m.sdp).replace(/(a=fmtp:\d+ [^\r\n]*packetization-mode=1[^\r\n]*)/g, "$1;x-google-start-bitrate=8000");
     await este.setRemoteDescription({ type: "answer", sdp });
   });
-  c.on("close", () => { if (canal === c) { este.close(); clearInterval(relogio); $("medidas").textContent = ""; estado("Seu amigo saiu. Se abrir o link de novo, ele volta."); } });
+  c.on("close", () => tira(c));
+  setTimeout(() => { if (este.connectionState !== "connected") tira(c); }, 30000);
   for (const t of fluxo.getTracks()) este.addTrack(t, fluxo);
   escolheCodec(este.getTransceivers().find(t => t.sender.track?.kind === "video"));
   await este.setLocalDescription(await este.createOffer()); await pronto(este);
-  c.send({ tipo: "oferta", sdp: este.localDescription.sdp });
+  if (c.open) c.send({ tipo: "oferta", sdp: este.localDescription.sdp });
 }
 
 $("mostrar").onclick = async () => {
@@ -193,10 +216,12 @@ function procura(espera = 0) {
     canal?.close();
     const c = canal = peer.connect(sala, { reliable: true });
     // Se em 15 s nada abriu, tenta de novo
-    tentativa = setTimeout(() => { if (canal === c && !c.open) { estado(BLOQUEIO, "erro"); procura(); } }, 15000);
+    tentativa = setTimeout(() => { if (canal === c && !c.open) { estado("Tentando conectar. Deixe esta página aberta."); procura(); } }, 12000);
     c.on("open", () => { clearTimeout(tentativa); estado("Conectando"); });
     c.on("data", async m => {
-      if (canal !== c || m?.tipo !== "oferta") return;
+      if (canal !== c) return;
+      if (m?.tipo === "cheio") { c.close(); clearTimeout(tentativa); return estado(`Já tem ${MAXIMO} pessoas assistindo. Feche as outras abas e recarregue.`, "erro"); }
+      if (m?.tipo !== "oferta") return;
       const este = conecta();
       este.ontrack = e => {
         $("video").srcObject = e.streams[0];
@@ -207,7 +232,7 @@ function procura(espera = 0) {
       await este.setLocalDescription(await este.createAnswer()); await pronto(este);
       c.send({ tipo: "resposta", sdp: este.localDescription.sdp });
     });
-    c.on("close", () => { if (canal === c) { pc?.close(); clearInterval(relogio); $("medidas").textContent = ""; $("video").srcObject = null; estado("A transmissão parou. Se ela voltar, aparece aqui sozinha."); procura(3000); } });
+    c.on("close", () => { if (canal === c && !/^Já tem/.test($("estado").textContent)) { pc?.close(); clearInterval(relogio); $("medidas").textContent = ""; $("video").srcObject = null; estado("A transmissão parou. Se ela voltar, aparece aqui sozinha."); procura(3000); } });
   }, espera);
 }
 function entra() {
@@ -215,7 +240,7 @@ function entra() {
   peer.on("open", () => procura());
   peer.on("error", e => {
     if (e.type === "peer-unavailable") { estado("Esperando a transmissão começar. Deixe esta página aberta."); procura(3000); }
-    else if (pc?.connectionState !== "connected") { estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro"); procura(4000); }
+    else if (!canal?.open && pc?.connectionState !== "connected") { estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro"); procura(4000); }
   });
 }
 
@@ -224,17 +249,17 @@ $("copiar").onclick = async () => {
   try { await navigator.clipboard.writeText($("link").value); } catch { document.execCommand("copy"); }
   $("copiar").textContent = "Copiado"; setTimeout(() => $("copiar").textContent = "Copiar link", 1500);
 };
-$("trocar").onclick = () => { const s = minhaSala(true); mostraLink(s); if (peer) { canal?.close(); peer.destroy(); estado("Preparando o link"); abreSala(s); } };
+$("trocar").onclick = () => { const s = minhaSala(true); mostraLink(s); if (peer) { [...pessoas.keys()].forEach(tira); peer.destroy(); estado("Preparando o link"); abreSala(s); } };
 $("som").onclick = () => { $("video").muted = !$("video").muted; $("som").textContent = $("video").muted ? "Ligar som" : "Desligar som"; };
 $("cheia").onclick = () => $("video").requestFullscreen();
-function encerra() { fluxo?.getTracks().forEach(t => t.stop()); canal?.close(); pc?.close(); peer?.destroy(); setTimeout(() => location.reload(), 300); }
+function encerra() { fluxo?.getTracks().forEach(t => t.stop()); [...pessoas.keys()].forEach(tira); peer?.destroy(); setTimeout(() => location.reload(), 300); }
 $("parar").onclick = encerra;
-addEventListener("pagehide", () => { canal?.close(); peer?.destroy(); });
+addEventListener("pagehide", () => { canal?.close(); [...pessoas.keys()].forEach(tira); peer?.destroy(); });
 addEventListener("hashchange", () => location.reload());
 
 if (typeof Peer === "undefined") estado("Não deu para carregar a página inteira. Recarregue com F5.", "erro");
 else if (papel === "assiste") { $("parar").hidden = true; estado("Procurando a transmissão"); entra(); }
-else { $("inicio").hidden = $("convite").hidden = false; mostraLink(minhaSala()); }
+else { $("inicio").hidden = $("convite").hidden = false; mostraLink(minhaSala()); $("aviso").hidden = !FIREFOX; }
 </script>
 </body>
 </html>
