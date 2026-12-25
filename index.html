@@ -21,8 +21,8 @@
   button:disabled { opacity:.45; cursor:default; }
   :focus-visible { outline:2px solid var(--cor); outline-offset:2px; }
   label { display:grid; gap:4px; font-size:14px; color:var(--fraco); }
-  select, textarea { font:inherit; color:var(--texto); background:var(--fundo); border:1px solid var(--linha); border-radius:8px; padding:9px 10px; }
-  textarea { width:100%; height:84px; resize:vertical; font:13px/1.4 Consolas,monospace; word-break:break-all; margin-bottom:10px; }
+  select, input { font:inherit; color:var(--texto); background:var(--fundo); border:1px solid var(--linha); border-radius:8px; padding:9px 10px; }
+  input { width:100%; margin-bottom:10px; }
   video { width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; display:block; }
   #estado { font-weight:600; color:var(--texto); }
   #estado.ok { color:var(--ok); } #estado.erro { color:var(--erro); }
@@ -32,9 +32,9 @@
 <body>
 <main>
   <h1>Compartilhar tela</h1>
-  <p>O vídeo vai direto de um PC para o outro. Os dois precisam deste mesmo arquivo aberto.</p>
+  <p>O vídeo vai do PC de quem mostra para o de quem assiste, criptografado.</p>
 
-  <section id="inicio">
+  <section id="inicio" hidden>
     <div class="linha">
       <label>Quadros por segundo
         <select id="fps"><option>60</option><option selected>100</option></select>
@@ -43,21 +43,17 @@
         <select id="banda"><option value="10">Leve, 10 Mbps</option><option value="20" selected>Boa, 20 Mbps</option><option value="35">Máxima, 35 Mbps</option></select>
       </label>
       <button class="forte" id="mostrar">Mostrar minha tela</button>
-      <button id="assistir">Assistir</button>
     </div>
   </section>
 
-  <section id="passoSai" hidden>
-    <h2 id="tituloSai"></h2>
-    <p id="textoSai"></p>
-    <textarea id="codigoSai" readonly aria-label="Código para enviar"></textarea>
-    <button class="forte" id="copiar">Copiar código</button>
-  </section>
-
-  <section id="passoEntra" hidden>
-    <h2 id="tituloEntra"></h2>
-    <textarea id="codigoEntra" aria-label="Código recebido" placeholder="Cole aqui o código"></textarea>
-    <button class="forte" id="usar">Usar código</button>
+  <section id="convite" hidden>
+    <h2>Link do seu amigo</h2>
+    <p>É só abrir e assistir. O link é sempre o mesmo. Quem tiver ele consegue ver a sua tela enquanto você transmite.</p>
+    <input id="link" readonly aria-label="Link para o seu amigo">
+    <div class="linha">
+      <button class="forte" id="copiar">Copiar link</button>
+      <button id="trocar">Trocar link</button>
+    </div>
   </section>
 
   <section id="palco" hidden>
@@ -72,41 +68,42 @@
   </section>
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js" integrity="sha384-x0YgkOr/3UOZP2CRDxGW9e0Q+2Qjyr3uJrm4xU32Y7ZCNAo7Cc7bjhrZMi/dwczu" crossorigin="anonymous"></script>
 <script>
 const $ = id => document.getElementById(id);
-let pc, papel, fluxo, relogio, antes;
+const SERVIDORES = { iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] }] };
+const BLOQUEIO = "A internet de um de vocês está bloqueando a ligação direta. Tentando de novo. Se não for, um dos dois pode testar com a internet do celular.";
+const sala = location.hash.slice(1), papel = sala ? "assiste" : "mostra";
+let peer, canal, pc, fluxo, relogio, antes, tentativa;
 
 const estado = (texto, classe = "") => { $("palco").hidden = false; $("estado").textContent = texto; $("estado").className = classe; };
 
-// O código é a descrição da conexão, comprimida para caber numa mensagem do Discord
-async function passa(bytes, tr) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(tr)).arrayBuffer()); }
-async function fecha(desc) {
-  const b = await passa(new TextEncoder().encode(desc.sdp.replace(/a=candidate:\S+ \d+ tcp [^\r\n]*\r\n/gi, "")), new CompressionStream("deflate-raw"));
-  return (desc.type === "offer" ? "TELA1-" : "TELA2-") + btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+// O link fica guardado neste navegador, para ser sempre o mesmo
+function minhaSala(nova) {
+  let s = null;
+  try { s = localStorage.getItem("sala"); } catch {}
+  if (!s || nova) s = "tela-" + [...crypto.getRandomValues(new Uint8Array(10))].map(b => b.toString(16).padStart(2, "0")).join("");
+  try { localStorage.setItem("sala", s); } catch {}
+  return s;
 }
-async function abre(texto, tipo) {
-  const c = texto.replace(/[\s`]/g, ""), prefixo = tipo === "offer" ? "TELA1-" : "TELA2-";
-  if (!c.startsWith(prefixo)) throw new Error(/^TELA[12]-/.test(c) ? "Esse é o código errado: cole o que o seu amigo mandou, não o seu." : "Esse código está incompleto. Copie de novo, inteiro.");
-  try {
-    const b = Uint8Array.from(atob(c.slice(6).replace(/-/g, "+").replace(/_/g, "/")), x => x.charCodeAt(0));
-    return { type: tipo, sdp: new TextDecoder().decode(await passa(b, new DecompressionStream("deflate-raw"))) };
-  } catch { throw new Error("Esse código está incompleto. Copie de novo, inteiro."); }
-}
+const mostraLink = s => { $("link").value = location.href.split("#")[0] + "#" + s; };
 
 function conecta() {
-  pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
-  pc.onconnectionstatechange = () => {
-    const s = pc.connectionState;
-    if (s === "connected") { estado("Conectado", "ok"); $("passoSai").hidden = $("passoEntra").hidden = true; ajusta(); mede(); }
+  pc?.close(); clearInterval(relogio); $("medidas").textContent = "";
+  const este = pc = new RTCPeerConnection(SERVIDORES);
+  este.onconnectionstatechange = () => {
+    if (este !== pc) return;
+    const s = este.connectionState;
+    if (s === "connected") { estado("Conectado", "ok"); ajusta(); mede(); }
     else if (s === "connecting") estado("Conectando");
     else if (s === "disconnected") estado("A conexão caiu. Tentando voltar.");
-    else if (s === "failed") estado("Não deu para ligar os dois PCs direto. A internet de um de vocês bloqueia esse tipo de conexão.", "erro");
+    else if (s === "failed") papel === "assiste" ? (estado(BLOQUEIO, "erro"), procura(4000)) : estado("A conexão falhou. Esperando seu amigo tentar de novo.", "erro");
   };
+  return este;
 }
-// Espera o navegador descobrir os endereços, para um código só bastar
-const pronto = () => new Promise(ok => {
+const pronto = pc => new Promise(ok => {
   if (pc.iceGatheringState === "complete") return ok();
-  const t = setTimeout(ok, 5000);
+  const t = setTimeout(ok, 3000);
   pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); } });
 });
 // H264 usa a placa de vídeo; VP8 fica de reserva
@@ -143,8 +140,34 @@ function mede() {
     }
   }, 1000);
 }
-function mostraCodigo(titulo, texto, codigo) {
-  $("tituloSai").textContent = titulo; $("textoSai").textContent = texto; $("codigoSai").value = codigo; $("passoSai").hidden = false;
+
+// ---- Quem mostra
+function abreSala(id) {
+  peer = new Peer(id, { config: SERVIDORES });
+  peer.on("open", () => { if (pc?.connectionState !== "connected") estado("Pronto. Mande o link e espere seu amigo entrar."); });
+  peer.on("connection", c => c.on("open", () => atende(c)));
+  peer.on("disconnected", () => setTimeout(() => { if (peer && !peer.destroyed) peer.reconnect(); }, 2000));
+  peer.on("error", e => {
+    if (e.type === "unavailable-id") { estado("Preparando o link"); peer.destroy(); setTimeout(() => abreSala(id), 3000); }
+    else if (pc?.connectionState !== "connected") estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro");
+  });
+}
+async function atende(c) {
+  if (canal !== c) canal?.close();
+  canal = c;
+  const este = conecta();
+  estado("Seu amigo entrou. Conectando");
+  c.on("data", async m => {
+    if (este !== pc || m?.tipo !== "resposta") return;
+    // Começa já com boa qualidade, em vez de subir aos poucos
+    const sdp = libera(m.sdp).replace(/(a=fmtp:\d+ [^\r\n]*packetization-mode=1[^\r\n]*)/g, "$1;x-google-start-bitrate=8000");
+    await este.setRemoteDescription({ type: "answer", sdp });
+  });
+  c.on("close", () => { if (canal === c) { este.close(); clearInterval(relogio); $("medidas").textContent = ""; estado("Seu amigo saiu. Se abrir o link de novo, ele volta."); } });
+  for (const t of fluxo.getTracks()) este.addTrack(t, fluxo);
+  escolheCodec(este.getTransceivers().find(t => t.sender.track?.kind === "video"));
+  await este.setLocalDescription(await este.createOffer()); await pronto(este);
+  c.send({ tipo: "oferta", sdp: este.localDescription.sdp });
 }
 
 $("mostrar").onclick = async () => {
@@ -155,58 +178,63 @@ $("mostrar").onclick = async () => {
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
     });
   } catch { return estado("Nenhuma tela foi escolhida. Clique em Mostrar minha tela de novo.", "erro"); }
-  papel = "mostra"; $("inicio").hidden = true; $("video").srcObject = fluxo;
-  estado("Preparando o código");
-  conecta();
-  for (const t of fluxo.getTracks()) { if (t.kind === "video") { t.contentHint = "motion"; t.onended = encerra; } pc.addTrack(t, fluxo); }
-  escolheCodec(pc.getTransceivers().find(t => t.sender.track.kind === "video"));
-  await pc.setLocalDescription(await pc.createOffer()); await pronto();
-  mostraCodigo("1. Mande este código para o seu amigo", "Ele cola na página dele e te devolve outro código. Não feche esta página.", await fecha(pc.localDescription));
-  $("tituloEntra").textContent = "2. Cole aqui o código que ele devolveu"; $("passoEntra").hidden = false;
-  estado("Esperando o código do seu amigo");
+  $("inicio").hidden = true; $("video").srcObject = fluxo;
+  for (const t of fluxo.getVideoTracks()) { t.contentHint = "motion"; t.onended = encerra; }
+  estado("Preparando o link");
+  abreSala(minhaSala());
 };
 
-$("assistir").onclick = () => {
-  papel = "assiste"; $("inicio").hidden = true;
-  $("tituloEntra").textContent = "1. Cole aqui o código que o seu amigo mandou"; $("passoEntra").hidden = false; $("codigoEntra").focus();
-};
-
-$("usar").onclick = async () => {
-  $("usar").disabled = true;
-  try {
-    if (papel === "mostra") {
-      const r = await abre($("codigoEntra").value, "answer");
-      // Começa já com boa qualidade, em vez de subir aos poucos
-      r.sdp = libera(r.sdp).replace(/(a=fmtp:\d+ [^\r\n]*packetization-mode=1[^\r\n]*)/g, "$1;x-google-start-bitrate=8000");
-      await pc.setRemoteDescription(r); estado("Conectando");
-    } else {
-      const oferta = await abre($("codigoEntra").value, "offer");
-      conecta();
-      pc.ontrack = e => {
+// ---- Quem assiste
+function procura(espera = 0) {
+  clearTimeout(tentativa);
+  tentativa = setTimeout(() => {
+    if (peer?.destroyed !== false) return entra();
+    if (peer.disconnected) { peer.reconnect(); return procura(3000); }
+    canal?.close();
+    const c = canal = peer.connect(sala, { reliable: true });
+    // Se em 15 s nada abriu, tenta de novo
+    tentativa = setTimeout(() => { if (canal === c && !c.open) { estado(BLOQUEIO, "erro"); procura(); } }, 15000);
+    c.on("open", () => { clearTimeout(tentativa); estado("Conectando"); });
+    c.on("data", async m => {
+      if (canal !== c || m?.tipo !== "oferta") return;
+      const este = conecta();
+      este.ontrack = e => {
         $("video").srcObject = e.streams[0];
         try { e.receiver.jitterBufferTarget = 0; } catch {}
         if (e.track.kind === "audio") $("som").hidden = false;
       };
-      oferta.sdp = libera(oferta.sdp);
-      await pc.setRemoteDescription(oferta);
-      await pc.setLocalDescription(await pc.createAnswer()); await pronto();
-      $("passoEntra").hidden = true;
-      mostraCodigo("2. Devolva este código para o seu amigo", "Quando ele colar, a tela aparece aqui. Não feche esta página.", await fecha(pc.localDescription));
-      estado("Esperando o seu amigo colar o código");
-    }
-  } catch (e) { estado(e.message, "erro"); }
-  $("usar").disabled = false;
-};
+      await este.setRemoteDescription({ type: "offer", sdp: libera(m.sdp) });
+      await este.setLocalDescription(await este.createAnswer()); await pronto(este);
+      c.send({ tipo: "resposta", sdp: este.localDescription.sdp });
+    });
+    c.on("close", () => { if (canal === c) { pc?.close(); clearInterval(relogio); $("medidas").textContent = ""; $("video").srcObject = null; estado("A transmissão parou. Se ela voltar, aparece aqui sozinha."); procura(3000); } });
+  }, espera);
+}
+function entra() {
+  peer = new Peer({ config: SERVIDORES });
+  peer.on("open", () => procura());
+  peer.on("error", e => {
+    if (e.type === "peer-unavailable") { estado("Esperando a transmissão começar. Deixe esta página aberta."); procura(3000); }
+    else if (pc?.connectionState !== "connected") { estado("Sem contato com o serviço de conexão. Tentando de novo.", "erro"); procura(4000); }
+  });
+}
 
 $("copiar").onclick = async () => {
-  $("codigoSai").select();
-  try { await navigator.clipboard.writeText($("codigoSai").value); } catch { document.execCommand("copy"); }
-  $("copiar").textContent = "Copiado"; setTimeout(() => $("copiar").textContent = "Copiar código", 1500);
+  $("link").select();
+  try { await navigator.clipboard.writeText($("link").value); } catch { document.execCommand("copy"); }
+  $("copiar").textContent = "Copiado"; setTimeout(() => $("copiar").textContent = "Copiar link", 1500);
 };
+$("trocar").onclick = () => { const s = minhaSala(true); mostraLink(s); if (peer) { canal?.close(); peer.destroy(); estado("Preparando o link"); abreSala(s); } };
 $("som").onclick = () => { $("video").muted = !$("video").muted; $("som").textContent = $("video").muted ? "Ligar som" : "Desligar som"; };
 $("cheia").onclick = () => $("video").requestFullscreen();
-function encerra() { fluxo?.getTracks().forEach(t => t.stop()); pc?.close(); location.reload(); }
+function encerra() { fluxo?.getTracks().forEach(t => t.stop()); canal?.close(); pc?.close(); peer?.destroy(); setTimeout(() => location.reload(), 300); }
 $("parar").onclick = encerra;
+addEventListener("pagehide", () => { canal?.close(); peer?.destroy(); });
+addEventListener("hashchange", () => location.reload());
+
+if (typeof Peer === "undefined") estado("Não deu para carregar a página inteira. Recarregue com F5.", "erro");
+else if (papel === "assiste") { $("parar").hidden = true; estado("Procurando a transmissão"); entra(); }
+else { $("inicio").hidden = $("convite").hidden = false; mostraLink(minhaSala()); }
 </script>
 </body>
 </html>
